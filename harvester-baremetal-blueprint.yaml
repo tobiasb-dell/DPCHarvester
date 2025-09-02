@@ -1,0 +1,193 @@
+
+tosca_definitions_version: cloudify_dsl_1_3
+
+description: >
+  Roll out SUSE Harvester on bare metal using unattended PXE/iPXE + Harvester configuration.
+  Steps: render Harvester config -> stage iPXE/ISO assets -> serve via HTTP -> (optional) IPMI boot.
+
+imports:
+  - https://cloudify.co/spec/cloudify/6.3.0/types.yaml
+
+inputs:
+  mode:
+    type: string
+    default: create
+    constraints:
+      - valid_values: [create, join]
+
+  vip:
+    type: string
+    default: ""
+  vip_mode:
+    type: string
+    default: static
+    constraints:
+      - valid_values: [static, dhcp]
+  token:
+    type: string
+    default: ""
+  server_url:
+    type: string
+    default: ""
+
+  hostname:
+    type: string
+    default: "harv-node01"
+  ssh_authorized_keys:
+    type: list
+    default: []
+  rancher_password:
+    type: string
+    default: ""
+
+  mgmt_interface_name:
+    type: string
+    default: "ens5"
+  mgmt_method:
+    type: string
+    default: "dhcp"
+  mgmt_default_route:
+    type: boolean
+    default: true
+
+  install_device:
+    type: string
+    default: "/dev/sda"
+  data_disk:
+    type: string
+    default: ""
+
+  harvester_version:
+    type: string
+    default: "v1.1.2"
+  iso_url:
+    type: string
+  vmlinuz_url:
+    type: string
+  initrd_url:
+    type: string
+  rootfs_url:
+    type: string
+
+  work_dir:
+    type: string
+    default: /opt/harvester-auto
+  http_port:
+    type: integer
+    default: 8080
+  server_host:
+    type: string
+    default: ""
+
+  boot_via_ipmi:
+    type: boolean
+    default: false
+  ipmi_host:
+    type: string
+    default: ""
+  ipmi_user:
+    type: string
+    default: ""
+  ipmi_password:
+    type: string
+    default: ""
+
+node_templates:
+
+  harvester_config:
+    type: cloudify.nodes.SoftwareComponent
+    properties:
+      work_dir: { get_input: work_dir }
+    interfaces:
+      cloudify.interfaces.lifecycle:
+        create:
+          implementation: scripts/render_harvester_config.py
+          executor: central_deployment_agent
+          inputs:
+            work_dir: { get_property: [ SELF, work_dir ] }
+            params:
+              mode: { get_input: mode }
+              hostname: { get_input: hostname }
+              ssh_authorized_keys: { get_input: ssh_authorized_keys }
+              rancher_password: { get_input: rancher_password }
+              mgmt_interface_name: { get_input: mgmt_interface_name }
+              mgmt_method: { get_input: mgmt_method }
+              mgmt_default_route: { get_input: mgmt_default_route }
+              install_device: { get_input: install_device }
+              data_disk: { get_input: data_disk }
+              vip: { get_input: vip }
+              vip_mode: { get_input: vip_mode }
+              token: { get_input: token }
+              server_url: { get_input: server_url }
+
+  ipxe_assets:
+    type: cloudify.nodes.SoftwareComponent
+    relationships:
+      - type: cloudify.relationships.depends_on
+        target: harvester_config
+    properties:
+      work_dir: { get_input: work_dir }
+    interfaces:
+      cloudify.interfaces.lifecycle:
+        create:
+          implementation: scripts/fetch_and_prepare_assets.sh
+          executor: central_deployment_agent
+          inputs:
+            work_dir: { get_property: [ SELF, work_dir ] }
+            iso_url: { get_input: iso_url }
+            vmlinuz_url: { get_input: vmlinuz_url }
+            initrd_url: { get_input: initrd_url }
+            rootfs_url: { get_input: rootfs_url }
+            mode: { get_input: mode }
+            http_port: { get_input: http_port }
+
+  http_server:
+    type: cloudify.nodes.WebServer
+    relationships:
+      - type: cloudify.relationships.depends_on
+        target: ipxe_assets
+    properties:
+      work_dir: { get_input: work_dir }
+      port: { get_input: http_port }
+    interfaces:
+      cloudify.interfaces.lifecycle:
+        start:
+          implementation: scripts/serve_http.sh
+          executor: central_deployment_agent
+          inputs:
+            work_dir: { get_property: [ SELF, work_dir ] }
+            port: { get_property: [ SELF, port ] }
+        stop:
+          implementation: scripts/stop_http.sh
+          executor: central_deployment_agent
+
+  ipmi_boot:
+    type: cloudify.nodes.SoftwareComponent
+    relationships:
+      - type: cloudify.relationships.depends_on
+        target: http_server
+    properties:
+      enabled: { get_input: boot_via_ipmi }
+      ipmi_host: { get_input: ipmi_host }
+      ipmi_user: { get_input: ipmi_user }
+      ipmi_password: { get_input: ipmi_password }
+    interfaces:
+      cloudify.interfaces.lifecycle:
+        start:
+          implementation: scripts/ipmi_boot_pxe.sh
+          executor: central_deployment_agent
+          inputs:
+            enabled: { get_property: [ SELF, enabled ] }
+            ipmi_host: { get_property: [ SELF, ipmi_host ] }
+            ipmi_user: { get_property: [ SELF, ipmi_user ] }
+            ipmi_password: { get_property: [ SELF, ipmi_password ] }
+
+capabilities:
+  config_url:
+    value: { concat: [ "http://", { get_input: server_host }, ":", { get_input: http_port }, "/harvester/config.yaml" ] }
+  ipxe_create_url:
+    value: { concat: [ "http://", { get_input: server_host }, ":", { get_input: http_port }, "/harvester/ipxe-create" ] }
+  ipxe_join_url:
+    value: { concat: [ "http://", { get_input: server_host }, ":", { get_input: http_port }, "/harvester/ipxe-join" ] }
+  http_root:
+    value: { concat: [ "http://", { get_input: server_host }, ":", { get_input: http_port }, "/harvester/" ] }
